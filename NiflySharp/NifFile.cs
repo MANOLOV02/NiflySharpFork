@@ -566,6 +566,24 @@ namespace NiflySharp
                 }
             }
 
+            // pre-S7 paso 14b, rv-71 (the user's decision of 4-dic: the save keeps moving the children, and a NiSwitchNode's index FOLLOWS
+            // its child): CleanInvalidRefs below removes the empty references of a children array (unless KeepEmptyRefs) and moves the later
+            // ones down, as the reorder of SortGraph moves them. The index := the slot its child will have once the empty ones before it are
+            // gone; an index of -1, past the array or on an empty reference (none of them draws a child: FO4 OnVisible 0x1416CC408 /
+            // 0x1416CC41E, SSE 0x140EEE118 / 0x140EEE12E) stays -1 (0xFFFFFFFF).
+            foreach (var switchNode in Blocks.OfType<NiSwitchNode>())
+            {
+                if (switchNode.Children == null || switchNode.Children.KeepEmptyRefs)
+                    continue;
+
+                var switchChildren = switchNode.Children.Indices.ToList();
+                int oldIndex = unchecked((int)switchNode.Index);
+                int newIndex = -1;
+                if (oldIndex >= 0 && oldIndex < switchChildren.Count && switchChildren[oldIndex] != NiRef.NPOS)
+                    newIndex = switchChildren.Take(oldIndex).Count(i => i != NiRef.NPOS);
+                switchNode.Index = newIndex < 0 ? 0xFFFFFFFFu : (uint)newIndex;
+            }
+
             foreach (var block in Blocks)
             {
                 foreach (var refArray in block.ReferenceArrays)
@@ -1730,7 +1748,12 @@ namespace NiflySharp
             bool reorderChildRefs = !root.GetType().IsAssignableTo(typeof(BSOrderedNode));
             if (reorderChildRefs)
             {
+                // pre-S7 paso 14b, rv-71 (propuesta_pre_s7.md §2.5 F1-6; decision del usuario del 4-dic: dentro de pre-S7, con P-ORDEN
+                // "como hoy" el reorden AJUSTA el indice): newChildPositions holds, for each new slot, the position its reference had in the
+                // old array (-1 for the 0 that the root's shape order writes when it finds no such shape), so a NiSwitchNode's index can
+                // follow its child below. The order itself is the one this function always gave.
                 var newChildIndices = new List<int>(childIndices.Count);
+                var newChildPositions = new List<int>(childIndices.Count);
                 var newChildRefs = new NiBlockRefArray<NiAVObject>();
 
                 if (Header.Version.IsOB() || Header.Version.IsFO3())
@@ -1741,23 +1764,30 @@ namespace NiflySharp
                     // 3. other
 
                     // Add nodes with children
-                    foreach (var index in childIndices)
+                    for (int pos = 0; pos < childIndices.Count; pos++)
                     {
+                        int index = childIndices[pos];
                         var node = GetBlock<NiNode>(index);
                         if (node != null && node.Children.Count > 0)
                         {
                             newChildIndices.Add(index);
+                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
 
                     // Add shapes
                     var shapeIndices = new List<int>();
-                    foreach (var index in childIndices)
+                    var shapePositions = new List<int>();
+                    for (int pos = 0; pos < childIndices.Count; pos++)
                     {
+                        int index = childIndices[pos];
                         var shape = GetBlock<INiShape>(index);
                         if (shape != null)
+                        {
                             shapeIndices.Add(index);
+                            shapePositions.Add(pos);
+                        }
                     }
 
                     if (isRootNode)
@@ -1766,20 +1796,26 @@ namespace NiflySharp
                         if (sortState.RootShapeOrder.Count == shapeIndices.Count)
                         {
                             var newShapeIndices = new List<int>().Resize(shapeIndices.Count);
+                            var newShapePositions = new List<int>().Resize(shapeIndices.Count, -1);
                             for (int si = 0; si < sortState.RootShapeOrder.Count; si++)
                             {
                                 int it = shapeIndices.FindIndex(i => i == sortState.RootShapeOrder[si]);
                                 if (it != -1)
+                                {
                                     newShapeIndices[si] = shapeIndices[it];
+                                    newShapePositions[si] = shapePositions[it];
+                                }
                             }
                             shapeIndices = newShapeIndices;
+                            shapePositions = newShapePositions;
                         }
                     }
 
-                    foreach (var index in shapeIndices)
+                    for (int k = 0; k < shapeIndices.Count; k++)
                     {
-                        newChildIndices.Add(index);
-                        newChildRefs.AddBlockRef(index);
+                        newChildIndices.Add(shapeIndices[k]);
+                        newChildPositions.Add(shapePositions[k]);
+                        newChildRefs.AddBlockRef(shapeIndices[k]);
                     }
                 }
                 else
@@ -1790,23 +1826,30 @@ namespace NiflySharp
                     // 3. other
 
                     // Add nodes
-                    foreach (var index in childIndices)
+                    for (int pos = 0; pos < childIndices.Count; pos++)
                     {
+                        int index = childIndices[pos];
                         var node = GetBlock<NiNode>(index);
                         if (node != null)
                         {
                             newChildIndices.Add(index);
+                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
 
                     // Add shapes
                     var shapeIndices = new List<int>();
-                    foreach (var index in childIndices)
+                    var shapePositions = new List<int>();
+                    for (int pos = 0; pos < childIndices.Count; pos++)
                     {
+                        int index = childIndices[pos];
                         var shape = GetBlock<INiShape>(index);
                         if (shape != null)
+                        {
                             shapeIndices.Add(index);
+                            shapePositions.Add(pos);
+                        }
                     }
 
                     if (isRootNode)
@@ -1815,45 +1858,69 @@ namespace NiflySharp
                         if (sortState.RootShapeOrder.Count == shapeIndices.Count)
                         {
                             var newShapeIndices = new List<int>().Resize(shapeIndices.Count);
+                            var newShapePositions = new List<int>().Resize(shapeIndices.Count, -1);
                             for (int si = 0; si < sortState.RootShapeOrder.Count; si++)
                             {
                                 int it = shapeIndices.FindIndex(i => i == sortState.RootShapeOrder[si]);
                                 if (it != -1)
+                                {
                                     newShapeIndices[si] = shapeIndices[it];
+                                    newShapePositions[si] = shapePositions[it];
+                                }
                             }
                             shapeIndices = newShapeIndices;
+                            shapePositions = newShapePositions;
                         }
                     }
 
-                    foreach (var index in shapeIndices)
+                    for (int k = 0; k < shapeIndices.Count; k++)
                     {
-                        newChildIndices.Add(index);
-                        newChildRefs.AddBlockRef(index);
+                        newChildIndices.Add(shapeIndices[k]);
+                        newChildPositions.Add(shapePositions[k]);
+                        newChildRefs.AddBlockRef(shapeIndices[k]);
                     }
                 }
 
                 // Add missing others
-                foreach (var index in childIndices)
+                for (int pos = 0; pos < childIndices.Count; pos++)
                 {
+                    int index = childIndices[pos];
                     if (!newChildIndices.Contains(index))
                     {
                         var obj = GetBlock<NiObject>(index);
                         if (obj != null)
                         {
                             newChildIndices.Add(index);
+                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
                 }
 
                 // Add empty refs
-                foreach (var index in childIndices)
+                for (int pos = 0; pos < childIndices.Count; pos++)
                 {
-                    if (index == NiRef.NPOS)
+                    if (childIndices[pos] == NiRef.NPOS)
                     {
-                        newChildIndices.Add(index);
-                        newChildRefs.AddBlockRef(index);
+                        newChildIndices.Add(childIndices[pos]);
+                        newChildPositions.Add(pos);
+                        newChildRefs.AddBlockRef(childIndices[pos]);
                     }
+                }
+
+                // pre-S7 paso 14b, rv-71: a NiSwitchNode draws ONE child, the one in the slot of its index (FO4 OnVisible 0x1416CC3F0: index < 0
+                // -> nothing, 0x1416CC408; a null slot -> nothing, 0x1416CC41E..421; SSE 0x140EEE100, 0x140EEE118 / 0x140EEE12E..131; the
+                // actor's geometry visitor FO4 0x14217F53D..559 reads slot[index] only with 0 <= index < size). The reorder moves that child,
+                // so the index follows it: index := the new slot of the child that was in the old slot of the index. An index of -1, or one
+                // that did not point to a block (past the array, a null slot, a reference that is no block - none of them draws a child),
+                // stays -1 (0xFFFFFFFF: the engine reads the uint as an int32, re_dospadres §1.4).
+                if (root is NiSwitchNode switchNode)
+                {
+                    int oldIndex = unchecked((int)switchNode.Index);
+                    int newIndex = -1;
+                    if (oldIndex >= 0 && oldIndex < childIndices.Count && childIndices[oldIndex] != NiRef.NPOS && GetBlock<NiObject>(childIndices[oldIndex]) != null)
+                        newIndex = newChildPositions.IndexOf(oldIndex);
+                    switchNode.Index = newIndex < 0 ? 0xFFFFFFFFu : (uint)newIndex;
                 }
 
                 // Assign child ref array with new order
