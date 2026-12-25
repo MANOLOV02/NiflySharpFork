@@ -58,6 +58,7 @@ namespace NiflySharp
         public override void Sync(NiStreamReversible stream)
         {
             stream.Sync(ref _listSizeStream);
+            stream.CheckReadRefCount(_listSizeStream);
             Resize(_listSizeStream);
 
             foreach (var r in _refs)
@@ -94,6 +95,30 @@ namespace NiflySharp
                 _refs.RemoveAt(id);
                 _listSizeStream = _refs.Count;
             }
+        }
+
+        public override int RemoveRefsTo(int blockIndex)
+        {
+            if (blockIndex == NiRef.NPOS)
+                return 0;
+
+            if (!KeepEmptyRefs)
+            {
+                int removed = _refs.RemoveAll(r => r.Index == blockIndex);
+                _listSizeStream = _refs.Count;
+                return removed;
+            }
+
+            int cleared = 0;
+            foreach (var r in _refs)
+            {
+                if (r.Index == blockIndex)
+                {
+                    r.Clear();
+                    cleared++;
+                }
+            }
+            return cleared;
         }
 
         public override IEnumerable<int> Indices
