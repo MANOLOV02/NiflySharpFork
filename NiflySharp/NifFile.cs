@@ -5,6 +5,7 @@ using NiflySharp.Interfaces;
 using NiflySharp.Stream;
 using NiflySharp.Structs;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -50,6 +51,14 @@ namespace NiflySharp
         /// classes whose binary name differs from their C# identifier (e.g. <c>BSSkin::Instance</c>).
         /// </summary>
         private static Dictionary<string, Type> _blockTypesByBinaryName;
+
+        /// <summary>
+        /// Block type name to C# type, for names without a <see cref="NifBlockNameAttribute"/>.
+        /// <see cref="Type.GetType(string)"/> was otherwise called once per block on every load.
+        /// Only names that resolve are cached, so names read from corrupt files can't grow it.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, Type> _blockTypesByName =
+            new(StringComparer.Ordinal);
 
         private static Dictionary<string, Type> GetBlockTypesByBinaryName()
         {
@@ -164,7 +173,8 @@ namespace NiflySharp
         /// <returns>
         /// Result code:
         ///  0 = success
-        /// >0 = error
+        ///  3 = block size mismatch (only with <see cref="NifFileLoadOptions.CheckBlockSizes"/>)
+        /// >0 = other error
         /// </returns>
         public int Load(string fileName, NifFileLoadOptions options = null)
         {
@@ -187,7 +197,8 @@ namespace NiflySharp
         /// <returns>
         /// Result code:
         ///  0 = success
-        /// >0 = error
+        ///  3 = block size mismatch (only with <see cref="NifFileLoadOptions.CheckBlockSizes"/>)
+        /// >0 = other error
         /// </returns>
         public int Load(System.IO.Stream stream, NifFileLoadOptions options = null)
         {
@@ -260,8 +271,13 @@ namespace NiflySharp
                     // identifier (e.g. "BSSkin::Instance") are looked up via NifBlockNameAttribute
                     // emitted by the source generator; everything else falls back to direct
                     // namespace lookup.
-                    if (!GetBlockTypesByBinaryName().TryGetValue(blockTypeStr, out Type blockType))
+                    if (!GetBlockTypesByBinaryName().TryGetValue(blockTypeStr, out Type blockType) &&
+                        !_blockTypesByName.TryGetValue(blockTypeStr, out blockType))
+                    {
                         blockType = Type.GetType("NiflySharp.Blocks." + blockTypeStr);
+                        if (blockType != null)
+                            _blockTypesByName.TryAdd(blockTypeStr, blockType);
+                    }
                     blockStreamable = Activator.CreateInstance(blockType) as INiStreamable;
                 }
                 catch
@@ -281,6 +297,9 @@ namespace NiflySharp
 
                 if (blockStreamable != null)
                 {
+                    int expectedSize = options.CheckBlockSizes && stream.CanSeek ? Header.GetBlockSize(i) : -1;
+                    long blockStart = expectedSize >= 0 ? stream.Position : 0;
+
                     try
                     {
                         // Read the block
@@ -292,6 +311,13 @@ namespace NiflySharp
                         // Truncated or malformed block data
                         Clear();
                         return 1;
+                    }
+
+                    if (expectedSize >= 0 && stream.Position - blockStart != expectedSize)
+                    {
+                        // Block read a different number of bytes than the header says it has
+                        Clear();
+                        return 3;
                     }
 
                     block = blockStreamable as NiObject;
@@ -457,7 +483,12 @@ namespace NiflySharp
 
                     bsTriShape.SetVertexDataSSE(skinPart.VertexData);
 
-                    var tris = new List<Triangle>();
+                    int triCount = 0;
+                    foreach (var part in CollectionsMarshal.AsSpan(skinPart.Partitions))
+                        triCount += part.TrianglesCopy.Count;
+
+                    var tris = new List<Triangle>(triCount);
+                    skinPart.triParts.EnsureCapacity(skinPart.triParts.Count + triCount);
 
                     for (int pi = 0; pi < skinPart.Partitions.Count; ++pi)
                     {
@@ -566,22 +597,12 @@ namespace NiflySharp
                 }
             }
 
-            // pre-S7 paso 14b, rv-71 (the user's decision of 4-dic: the save keeps moving the children, and a NiSwitchNode's index FOLLOWS
-            // its child): CleanInvalidRefs below removes the empty references of a children array (unless KeepEmptyRefs) and moves the later
-            // ones down, as the reorder of SortGraph moves them. The index := the slot its child will have once the empty ones before it are
-            // gone; an index of -1, past the array or on an empty reference (none of them draws a child: FO4 OnVisible 0x1416CC408 /
-            // 0x1416CC41E, SSE 0x140EEE118 / 0x140EEE12E) stays -1 (0xFFFFFFFF).
-            foreach (var switchNode in Blocks.OfType<NiSwitchNode>())
+            // CleanInvalidRefs removes empty child refs: the active index follows its child
+            foreach (var switchNode in Blocks.OfType<NiSwitchNode>().Where(n => n.Children?.KeepEmptyRefs == false))
             {
-                if (switchNode.Children == null || switchNode.Children.KeepEmptyRefs)
-                    continue;
-
-                var switchChildren = switchNode.Children.Indices.ToList();
-                int oldIndex = unchecked((int)switchNode.Index);
-                int newIndex = -1;
-                if (oldIndex >= 0 && oldIndex < switchChildren.Count && switchChildren[oldIndex] != NiRef.NPOS)
-                    newIndex = switchChildren.Take(oldIndex).Count(i => i != NiRef.NPOS);
-                switchNode.Index = newIndex < 0 ? 0xFFFFFFFFu : (uint)newIndex;
+                var children = switchNode.Children.Indices.ToList();
+                bool hasActive = switchNode.Index < children.Count && children[(int)switchNode.Index] != NiRef.NPOS;
+                switchNode.Index = hasActive ? (uint)children.Take((int)switchNode.Index).Count(i => i != NiRef.NPOS) : uint.MaxValue;
             }
 
             foreach (var block in Blocks)
@@ -868,6 +889,10 @@ namespace NiflySharp
                 }
             }
 
+            // Same file: all nodes exist and the cloned skin already points to its bones
+            if (srcNif == this)
+                return destShape;
+
             // Bones
             var srcBoneList = srcNif.GetShapeBoneNames(srcShape);
 
@@ -1074,6 +1099,24 @@ namespace NiflySharp
         }
 
         /// <summary>
+        /// Calculates tangents and bitangents of shape <paramref name="shape"/>,
+        /// using its geometry data block if it has one (e.g. <see cref="NiTriShapeData"/>, <see cref="NiTriStripsData"/>)
+        /// or the shape itself for <see cref="BSTriShape"/>.
+        /// </summary>
+        /// <param name="shape">Shape</param>
+        public void CalcTangentsForShape(INiShape shape)
+        {
+            if (shape == null)
+                return;
+
+            var geomData = GetBlock(shape.DataRef);
+            if (geomData != null)
+                geomData.CalcTangentSpace();
+            else if (shape is BSTriShape bsTriShape)
+                bsTriShape.CalcTangentSpace();
+        }
+
+        /// <summary>
         /// Returns the shader block assigned to <paramref name="shape"/>.
         /// </summary>
         /// <param name="shape">Shape</param>
@@ -1255,13 +1298,15 @@ namespace NiflySharp
             // Remove/adjust block references and pointers
             foreach (var b in Blocks)
             {
+                // Drop refs to the removed block from ref/ptr arrays first, before any renumbering.
+                // Arrays with KeepEmptyRefs (positional placeholders) clear the refs instead of removing them.
+                foreach (var refArray in b.ReferenceArrays)
+                    refArray.RemoveRefsTo(index);
+
                 foreach (var r in b.References.Where(r => r != null && !r.IsEmpty()))
                 {
                     if (r.Index == index)
-                    {
-                        r.List?.Remove(r);
                         r.Clear();
-                    }
                     else if (r.Index > index)
                         r.Index--;
                 }
@@ -1269,10 +1314,7 @@ namespace NiflySharp
                 foreach (var p in b.Pointers.Where(p => p != null && !p.IsEmpty()))
                 {
                     if (p.Index == index)
-                    {
-                        p.List?.Remove(p);
                         p.Clear();
-                    }
                     else if (p.Index > index)
                         p.Index--;
                 }
@@ -1377,23 +1419,57 @@ namespace NiflySharp
             if (rootId == NiRef.NPOS)
                 return;
 
-            for (int i = 0; i < Header.BlockCount; i++)
+            // A block is unreferenced when no ref or pointer of any block (itself included) names it,
+            // and removing one can leave the blocks it named unreferenced. Count incoming refs once and
+            // follow the counts down, instead of rescanning every block after each removal.
+            int count = Blocks.Count;
+            var incoming = new int[count];
+            foreach (var b in Blocks)
+                foreach (int target in ReferencedIndices(b, count))
+                    incoming[target]++;
+
+            bool Removable(int i) => i != rootId && Blocks[i] is T && Blocks[i] is NiObject;
+
+            var removed = new bool[count];
+            var pending = new Stack<int>();
+            for (int i = 0; i < count; i++)
             {
-                if (i != rootId)
+                if (incoming[i] == 0 && Removable(i))
                 {
-                    // Only check blocks of provided template type
-                    if (GetBlock<T>(i) is NiObject block && !IsBlockReferenced(block))
+                    removed[i] = true;
+                    pending.Push(i);
+                }
+            }
+
+            while (pending.Count > 0)
+            {
+                foreach (int target in ReferencedIndices(Blocks[pending.Pop()], count))
+                {
+                    if (--incoming[target] == 0 && !removed[target] && Removable(target))
                     {
-                        RemoveBlock(block);
-
-                        removalCount++;
-
-                        // Removing a block can cause others to become unreferenced
-                        RemoveUnreferencedBlocks<T>(rootId > i ? rootId - 1 : rootId, ref removalCount);
-                        return;
+                        removed[target] = true;
+                        pending.Push(target);
                     }
                 }
             }
+
+            // Highest index first, so the indices still to remove stay valid.
+            for (int i = count - 1; i >= 0; i--)
+            {
+                if (removed[i] && RemoveBlock(i))
+                    removalCount++;
+            }
+        }
+
+        private static IEnumerable<int> ReferencedIndices(INiObject block, int blockCount)
+        {
+            foreach (var r in block.References)
+                if (r != null && r.Index >= 0 && r.Index < blockCount)
+                    yield return r.Index;
+
+            foreach (var p in block.Pointers)
+                if (p != null && p.Index >= 0 && p.Index < blockCount)
+                    yield return p.Index;
         }
 
         public class SortState
@@ -1748,12 +1824,7 @@ namespace NiflySharp
             bool reorderChildRefs = !root.GetType().IsAssignableTo(typeof(BSOrderedNode));
             if (reorderChildRefs)
             {
-                // pre-S7 paso 14b, rv-71 (propuesta_pre_s7.md §2.5 F1-6; decision del usuario del 4-dic: dentro de pre-S7, con P-ORDEN
-                // "como hoy" el reorden AJUSTA el indice): newChildPositions holds, for each new slot, the position its reference had in the
-                // old array (-1 for the 0 that the root's shape order writes when it finds no such shape), so a NiSwitchNode's index can
-                // follow its child below. The order itself is the one this function always gave.
                 var newChildIndices = new List<int>(childIndices.Count);
-                var newChildPositions = new List<int>(childIndices.Count);
                 var newChildRefs = new NiBlockRefArray<NiAVObject>();
 
                 if (Header.Version.IsOB() || Header.Version.IsFO3())
@@ -1764,30 +1835,23 @@ namespace NiflySharp
                     // 3. other
 
                     // Add nodes with children
-                    for (int pos = 0; pos < childIndices.Count; pos++)
+                    foreach (var index in childIndices)
                     {
-                        int index = childIndices[pos];
                         var node = GetBlock<NiNode>(index);
                         if (node != null && node.Children.Count > 0)
                         {
                             newChildIndices.Add(index);
-                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
 
                     // Add shapes
                     var shapeIndices = new List<int>();
-                    var shapePositions = new List<int>();
-                    for (int pos = 0; pos < childIndices.Count; pos++)
+                    foreach (var index in childIndices)
                     {
-                        int index = childIndices[pos];
                         var shape = GetBlock<INiShape>(index);
                         if (shape != null)
-                        {
                             shapeIndices.Add(index);
-                            shapePositions.Add(pos);
-                        }
                     }
 
                     if (isRootNode)
@@ -1796,26 +1860,20 @@ namespace NiflySharp
                         if (sortState.RootShapeOrder.Count == shapeIndices.Count)
                         {
                             var newShapeIndices = new List<int>().Resize(shapeIndices.Count);
-                            var newShapePositions = new List<int>().Resize(shapeIndices.Count, -1);
                             for (int si = 0; si < sortState.RootShapeOrder.Count; si++)
                             {
                                 int it = shapeIndices.FindIndex(i => i == sortState.RootShapeOrder[si]);
                                 if (it != -1)
-                                {
                                     newShapeIndices[si] = shapeIndices[it];
-                                    newShapePositions[si] = shapePositions[it];
-                                }
                             }
                             shapeIndices = newShapeIndices;
-                            shapePositions = newShapePositions;
                         }
                     }
 
-                    for (int k = 0; k < shapeIndices.Count; k++)
+                    foreach (var index in shapeIndices)
                     {
-                        newChildIndices.Add(shapeIndices[k]);
-                        newChildPositions.Add(shapePositions[k]);
-                        newChildRefs.AddBlockRef(shapeIndices[k]);
+                        newChildIndices.Add(index);
+                        newChildRefs.AddBlockRef(index);
                     }
                 }
                 else
@@ -1826,30 +1884,23 @@ namespace NiflySharp
                     // 3. other
 
                     // Add nodes
-                    for (int pos = 0; pos < childIndices.Count; pos++)
+                    foreach (var index in childIndices)
                     {
-                        int index = childIndices[pos];
                         var node = GetBlock<NiNode>(index);
                         if (node != null)
                         {
                             newChildIndices.Add(index);
-                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
 
                     // Add shapes
                     var shapeIndices = new List<int>();
-                    var shapePositions = new List<int>();
-                    for (int pos = 0; pos < childIndices.Count; pos++)
+                    foreach (var index in childIndices)
                     {
-                        int index = childIndices[pos];
                         var shape = GetBlock<INiShape>(index);
                         if (shape != null)
-                        {
                             shapeIndices.Add(index);
-                            shapePositions.Add(pos);
-                        }
                     }
 
                     if (isRootNode)
@@ -1858,69 +1909,52 @@ namespace NiflySharp
                         if (sortState.RootShapeOrder.Count == shapeIndices.Count)
                         {
                             var newShapeIndices = new List<int>().Resize(shapeIndices.Count);
-                            var newShapePositions = new List<int>().Resize(shapeIndices.Count, -1);
                             for (int si = 0; si < sortState.RootShapeOrder.Count; si++)
                             {
                                 int it = shapeIndices.FindIndex(i => i == sortState.RootShapeOrder[si]);
                                 if (it != -1)
-                                {
                                     newShapeIndices[si] = shapeIndices[it];
-                                    newShapePositions[si] = shapePositions[it];
-                                }
                             }
                             shapeIndices = newShapeIndices;
-                            shapePositions = newShapePositions;
                         }
                     }
 
-                    for (int k = 0; k < shapeIndices.Count; k++)
+                    foreach (var index in shapeIndices)
                     {
-                        newChildIndices.Add(shapeIndices[k]);
-                        newChildPositions.Add(shapePositions[k]);
-                        newChildRefs.AddBlockRef(shapeIndices[k]);
+                        newChildIndices.Add(index);
+                        newChildRefs.AddBlockRef(index);
                     }
                 }
 
                 // Add missing others
-                for (int pos = 0; pos < childIndices.Count; pos++)
+                foreach (var index in childIndices)
                 {
-                    int index = childIndices[pos];
                     if (!newChildIndices.Contains(index))
                     {
                         var obj = GetBlock<NiObject>(index);
                         if (obj != null)
                         {
                             newChildIndices.Add(index);
-                            newChildPositions.Add(pos);
                             newChildRefs.AddBlockRef(index);
                         }
                     }
                 }
 
                 // Add empty refs
-                for (int pos = 0; pos < childIndices.Count; pos++)
+                foreach (var index in childIndices)
                 {
-                    if (childIndices[pos] == NiRef.NPOS)
+                    if (index == NiRef.NPOS)
                     {
-                        newChildIndices.Add(childIndices[pos]);
-                        newChildPositions.Add(pos);
-                        newChildRefs.AddBlockRef(childIndices[pos]);
+                        newChildIndices.Add(index);
+                        newChildRefs.AddBlockRef(index);
                     }
                 }
 
-                // pre-S7 paso 14b, rv-71: a NiSwitchNode draws ONE child, the one in the slot of its index (FO4 OnVisible 0x1416CC3F0: index < 0
-                // -> nothing, 0x1416CC408; a null slot -> nothing, 0x1416CC41E..421; SSE 0x140EEE100, 0x140EEE118 / 0x140EEE12E..131; the
-                // actor's geometry visitor FO4 0x14217F53D..559 reads slot[index] only with 0 <= index < size). The reorder moves that child,
-                // so the index follows it: index := the new slot of the child that was in the old slot of the index. An index of -1, or one
-                // that did not point to a block (past the array, a null slot, a reference that is no block - none of them draws a child),
-                // stays -1 (0xFFFFFFFF: the engine reads the uint as an int32, re_dospadres §1.4).
+                // The active index follows its child to the new order
                 if (root is NiSwitchNode switchNode)
                 {
-                    int oldIndex = unchecked((int)switchNode.Index);
-                    int newIndex = -1;
-                    if (oldIndex >= 0 && oldIndex < childIndices.Count && childIndices[oldIndex] != NiRef.NPOS && GetBlock<NiObject>(childIndices[oldIndex]) != null)
-                        newIndex = newChildPositions.IndexOf(oldIndex);
-                    switchNode.Index = newIndex < 0 ? 0xFFFFFFFFu : (uint)newIndex;
+                    int active = switchNode.Index < childIndices.Count ? childIndices[(int)switchNode.Index] : NiRef.NPOS;
+                    switchNode.Index = active != NiRef.NPOS ? (uint)newChildIndices.IndexOf(active) : uint.MaxValue;
                 }
 
                 // Assign child ref array with new order
